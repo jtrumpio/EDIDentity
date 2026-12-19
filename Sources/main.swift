@@ -20,19 +20,22 @@ func IOAVServiceSetVirtualEDIDMode(_ svc: CFTypeRef, _ mode: UnsafePointer<UInt3
 
 let usage = """
 usage: edidentity list
-       edidentity apply --target <alphanumeric serial> [--serial <n>]
-       edidentity reset --target <alphanumeric serial>
-       edidentity arrange --order <alphanumeric serial>,<alphanumeric serial>[,...]
-       edidentity watch --target <alphanumeric serial> [--serial <n>] [--order <serials>]
+       edidentity apply --target <id> [--serial <n>]
+       edidentity reset --target <id>
+       edidentity arrange --order <id>,<id>[,...]
+       edidentity watch --target <id> [--serial <n>] [--order <ids>]
 
-  list    show external displays with their EDID serials
+  list    show external displays with their port, EDID serials and name
   apply   override the target display's numeric serial once
   reset   restore the target display's factory EDID
   arrange place the listed displays side by side, left to right, once
   watch   stay running and re-apply whenever displays are reconnected;
           with --order, also put the displays back in that order whenever macOS swaps them
 
-  --serial defaults to a value derived from the alphanumeric serial.
+  <id> is either the display's alphanumeric EDID serial or its port, as `list` prints them.
+  The port (DCPEXT0, DCPEXT1, ...) is the Mac's display pipeline the monitor is attached to;
+  use it for monitors whose EDID carries no alphanumeric serial, such as many TVs.
+  --serial defaults to a value derived from the id.
 """
 
 func log(_ s: String) {
@@ -48,10 +51,30 @@ func fail(_ s: String) -> Never {
 
 struct Display {
     let service: CFTypeRef
+    let port: String
     let edid: [UInt8]
     var alnum: String? { alnumSerial(edid) }
     var serial: UInt32 { UInt32(edid[12]) | UInt32(edid[13]) << 8 | UInt32(edid[14]) << 16 | UInt32(edid[15]) << 24 }
     var name: String? { descriptor(edid, tag: 0xFC) }
+    // An id names this display if it is its alphanumeric serial or its port. Ids from the command
+    // line go through canonical() first, so a port may be typed in any case.
+    func matches(_ id: String) -> Bool { alnum == id || port == id }
+}
+
+// The display pipeline a service hangs off, read from its IORegistry path: "DCPEXT0", "DCPEXT1", ...
+// Falls back to the whole path when no such token is present.
+func portName(_ svc: io_service_t) -> String {
+    var path = [CChar](repeating: 0, count: 1024)
+    guard IORegistryEntryGetPath(svc, kIOServicePlane, &path) == KERN_SUCCESS else { return "?" }
+    let s = String(cString: path)
+    if let r = s.range(of: "DCPEXT[0-9]+", options: .regularExpression) { return String(s[r]) }
+    return s
+}
+
+// Spell a port the way `list` prints it. The default numeric serial is a hash of the id, so
+// "dcpext0" must not give the display a different serial than "DCPEXT0".
+func canonical(_ id: String) -> String {
+    id.range(of: "^dcpext[0-9]+$", options: [.regularExpression, .caseInsensitive]) != nil ? id.uppercased() : id
 }
 
 func descriptor(_ b: [UInt8], tag: UInt8) -> String? {
@@ -66,7 +89,7 @@ func descriptor(_ b: [UInt8], tag: UInt8) -> String? {
 
 func alnumSerial(_ b: [UInt8]) -> String? { descriptor(b, tag: 0xFF) }
 
-// FNV-1a, so the same alphanumeric serial always maps to the same numeric serial.
+// FNV-1a, so the same id (alphanumeric serial or port) always maps to the same numeric serial.
 func derivedSerial(_ s: String) -> UInt32 {
     var h: UInt32 = 2166136261
     for c in s.utf8 { h = (h ^ UInt32(c)) &* 16777619 }
@@ -94,13 +117,13 @@ func externalDisplays() -> [Display] {
         var out: Unmanaged<CFData>?
         guard IOAVServiceCopyEDID(av, &out) == kIOReturnSuccess, let data = out?.takeRetainedValue() else { continue }
         let b = [UInt8](data as Data)
-        if b.count >= 128 { result.append(Display(service: av, edid: b)) }
+        if b.count >= 128 { result.append(Display(service: av, port: portName(svc), edid: b)) }
     }
     return result
 }
 
-func findTarget(_ alnum: String) -> Display? {
-    externalDisplays().first { $0.alnum == alnum }
+func findTarget(_ id: String) -> Display? {
+    externalDisplays().first { $0.matches(id) }
 }
 
 func apply(_ d: Display, serial: UInt32) -> IOReturn {
@@ -125,7 +148,7 @@ func cgDisplay(_ d: Display) -> CGDirectDisplayID? {
 // arrangement it worked out before the override was applied.
 func arrangement(_ order: [String]) -> [(CGDirectDisplayID, CGPoint)]? {
     let all = externalDisplays()
-    let ids = order.compactMap { a in all.first { $0.alnum == a }.flatMap(cgDisplay) }
+    let ids = order.compactMap { a in all.first { $0.matches(a) }.flatMap(cgDisplay) }
     guard ids.count == order.count, Set(ids).count == ids.count else { return nil }
     let xs = ids.map { CGDisplayBounds($0).minX }
     guard zip(xs, xs.dropFirst()).contains(where: { $0 >= $1 }) else { return nil }
@@ -233,8 +256,8 @@ func option(_ name: String) -> String? {
     return args[i + 1]
 }
 
-let target = option("--target")
-let order = option("--order")?.split(separator: ",").map(String.init) ?? []
+let target = option("--target").map(canonical)
+let order = option("--order")?.split(separator: ",").map { canonical(String($0)) } ?? []
 let serialArg: UInt32? = option("--serial").map {
     guard let n = UInt32($0) else { fail("--serial must be a 32-bit unsigned integer") }
     return n
@@ -252,7 +275,7 @@ case "list":
     print("macOS serials: \(ids.prefix(Int(n)).map { CGDisplaySerialNumber($0) })")
     for d in externalDisplays() {
         let origin = cgDisplay(d).map { CGDisplayBounds($0).origin }.map { "  origin=(\(Int($0.x)),\(Int($0.y)))" } ?? ""
-        print("\(d.name ?? "?")  alphanumeric=\(d.alnum ?? "-")  serial=\(d.serial)\(origin)")
+        print("\(d.port)  \(d.name ?? "?")  alphanumeric=\(d.alnum ?? "-")  serial=\(d.serial)\(origin)")
     }
     let missing = displaysWithoutSpaces()
     if !missing.isEmpty { print("displays without Spaces (no wallpaper/menu bar): \(missing.joined(separator: ", "))") }

@@ -1,9 +1,10 @@
 #!/bin/zsh
 # Build, install to ~/.local/bin, and register a LaunchAgent that runs `edidentity watch` at login.
-# usage: scripts/install.sh <alphanumeric serial> [numeric serial] [--order <serial>,<serial>]
+# usage: scripts/install.sh <id> [numeric serial] [--order <id>,<id>]
+# <id> is an alphanumeric EDID serial or a port (DCPEXT0, DCPEXT1, ...), as `edidentity list` prints them.
 set -e
 zparseopts -D -E -order:=order
-[[ -n "$1" ]] || { echo "usage: $0 <alphanumeric serial> [numeric serial] [--order <serial>,<serial>]"; echo "find it with: edidentity list"; exit 1 }
+[[ -n "$1" ]] || { echo "usage: $0 <id> [numeric serial] [--order <id>,<id>]"; echo "find it with: edidentity list"; exit 1 }
 cd "${0:A:h}/.."
 
 mkdir -p build ~/.local/bin ~/Library/LaunchAgents ~/Library/Logs
